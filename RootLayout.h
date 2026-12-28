@@ -56,8 +56,9 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+// Find the preferred root partition ("macos" first, else "userdata") in LUN 0's primary GPT
+// (4096-byte sectors), then read the manifest at its first block. Read-only. Returns false
+// only if the GPT itself is unusable.
 static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
@@ -105,8 +106,10 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  static const char wanted[] = "userdata";
-  bool found = false;
+  // Prefer a dedicated "macos" partition (dual-boot layout); fall back to "userdata"
+  // (single-system layout). Score 0 = macos (highest), 1 = userdata, -1 = not a root candidate.
+  static const char *const wanted[] = { "macos", "userdata" };
+  int bestScore = -1;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -122,25 +125,33 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         return false;
       }
     }
-    bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
-        match = false;
-        break;
+    int score = -1;
+    for (unsigned w = 0; w < 2; w++) {
+      const char *name = wanted[w];
+      bool match = true;
+      for (unsigned c = 0; name[c]; c++) {
+        if (entry[56 + 2 * c] != static_cast<uint8_t> (name[c]) || entry[57 + 2 * c] != 0) {
+          match = false;
+          break;
+        }
       }
+      // Reject a partial name: the next UTF-16LE code unit must be NUL.
+      if (match && (entry[56 + 2 * strlen (name)] != 0 || entry[57 + 2 * strlen (name)] != 0)) match = false;
+      if (match) { score = static_cast<int> (w); break; }
     }
-    if (match) {
-      if (found) {
-        *why = "duplicate userdata partition";
-        return false;
-      }
-      layout->userdataFirst = le64 (entry + 32);
-      layout->userdataLast = le64 (entry + 40);
-      found = true;
+    if (score < 0) continue;
+    if (bestScore == score) {
+      *why = "duplicate root partition";
+      return false;
+    }
+    if (bestScore < 0 || score < bestScore) {
+      bestScore = score;
+      layout->userdataFirst = entryFirst;
+      layout->userdataLast = entryLast;
     }
   }
-  if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
+  if (bestScore < 0 || layout->userdataLast < layout->userdataFirst) {
+    *why = "no macos/userdata partition";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
